@@ -1,0 +1,3207 @@
+# ============================================================
+# All-India Transport Optimizer
+#
+# Features:
+# - Single transport modes
+# - All possible hybrid transport combinations
+# - GA + PSO + SA + ACO ensemble
+# - Minimum Cost
+# - Minimum Time
+# - Balanced optimization
+# - In-table row selection
+# - Full selected-row encryption
+# - Image-based LSB steganography
+# - SimPy virtual cloud testing
+# - Cloud-side decryption verification
+#
+# Important workflow:
+#
+# 1. Select source and destination.
+# 2. Click Find Optimal Transport.
+# 3. Click Choose inside the output table.
+# 4. Upload a cover image.
+# 5. Click Encrypt Selected Row.
+# 6. Download the generated stego PNG.
+# 7. Upload the same stego PNG and click Decrypt from Stego Image.
+#
+# Dataset:
+# all_india_transport_dataset50.csv
+# ============================================================
+
+
+# ============================================================
+# 1. Install required packages
+# ============================================================
+
+# Run this separately once in Kaggle if required:
+#
+!pip install simpy pillow
+
+
+# ============================================================
+# 2. Imports
+# ============================================================
+
+import os
+import io
+import random
+import base64
+import json
+import itertools
+import time
+
+import simpy
+import numpy as np
+import pandas as pd
+import ipywidgets as widgets
+
+from PIL import Image
+from dataclasses import dataclass, asdict
+from IPython.display import display, clear_output
+
+
+# ============================================================
+# 3. Locate and load dataset
+# ============================================================
+
+possible_paths = [
+    "/kaggle/working/all-india-transport-dataset50/"
+    "all_india_transport_dataset50.csv"
+]
+
+csv_path = next(
+    (
+        path
+        for path in possible_paths
+        if os.path.exists(path)
+    ),
+    None
+)
+
+if csv_path is None:
+    raise FileNotFoundError(
+        "Dataset not found. Add the CSV as a Kaggle dataset "
+        "or upload it to /kaggle/working/."
+    )
+
+print("Loading dataset from:")
+print(csv_path)
+
+df = pd.read_csv(csv_path)
+
+print("Dataset shape:", df.shape)
+display(df.head())
+
+
+# ============================================================
+# 4. Validate dataset and extract city list
+# ============================================================
+
+required_columns = [
+    "Source_City",
+    "Destination_City",
+    "Mode1",
+    "Mode1_Cost",
+    "Mode1_Time",
+    "Mode2",
+    "Mode2_Cost",
+    "Mode2_Time",
+    "Mode3",
+    "Mode3_Cost",
+    "Mode3_Time",
+    "Mode4",
+    "Mode4_Cost",
+    "Mode4_Time"
+]
+
+missing_columns = [
+    column
+    for column in required_columns
+    if column not in df.columns
+]
+
+if missing_columns:
+    raise ValueError(
+        "Missing columns: "
+        +
+        str(missing_columns)
+    )
+
+cities = sorted(
+    set(df["Source_City"].dropna().unique())
+    |
+    set(df["Destination_City"].dropna().unique())
+)
+
+print("Number of cities:", len(cities))
+
+
+# ============================================================
+# 5. Generate all single and hybrid transport modes
+# ============================================================
+
+def build_route_options(
+    source_city,
+    destination_city
+):
+    route = df[
+        (df["Source_City"] == source_city)
+        &
+        (df["Destination_City"] == destination_city)
+    ]
+
+    if route.empty:
+        return None
+
+    source_row = route.iloc[0]
+
+    individual_modes = []
+
+    for mode_number in range(1, 5):
+        mode_name = source_row[
+            f"Mode{mode_number}"
+        ]
+
+        mode_cost = source_row[
+            f"Mode{mode_number}_Cost"
+        ]
+
+        mode_time = source_row[
+            f"Mode{mode_number}_Time"
+        ]
+
+        if pd.isna(mode_name):
+            continue
+
+        if pd.isna(mode_cost):
+            continue
+
+        if pd.isna(mode_time):
+            continue
+
+        individual_modes.append({
+            "Mode": str(mode_name),
+            "Cost": float(mode_cost),
+            "Time": float(mode_time),
+            "Mode_Number": mode_number
+        })
+
+    if not individual_modes:
+        return None
+
+    all_options = []
+
+    for combination_size in range(
+        1,
+        len(individual_modes) + 1
+    ):
+        combinations = itertools.combinations(
+            individual_modes,
+            combination_size
+        )
+
+        for combination in combinations:
+            mode_names = [
+                item["Mode"]
+                for item in combination
+            ]
+
+            mode_numbers = [
+                item["Mode_Number"]
+                for item in combination
+            ]
+
+            total_cost = sum(
+                item["Cost"]
+                for item in combination
+            )
+
+            total_time = sum(
+                item["Time"]
+                for item in combination
+            )
+
+            transport_type = (
+                "Single Mode"
+                if combination_size == 1
+                else f"Hybrid {combination_size}-Mode"
+            )
+
+            all_options.append({
+                "Mode": " + ".join(mode_names),
+                "Transport_Type": transport_type,
+                "Number_of_Modes": combination_size,
+                "Component_Modes": " + ".join(mode_names),
+                "Mode_Numbers": ", ".join(
+                    str(number)
+                    for number in mode_numbers
+                ),
+                "Cost": total_cost,
+                "Time": total_time
+            })
+
+    return pd.DataFrame(all_options)
+
+
+# ============================================================
+# 6. Objective function
+# ============================================================
+
+def objective(
+    mode_index,
+    costs,
+    times,
+    weight_cost,
+    weight_time
+):
+    return (
+        weight_cost * costs[mode_index]
+        +
+        weight_time * times[mode_index]
+    )
+
+
+# ============================================================
+# 7. Genetic Algorithm
+# ============================================================
+
+def ga_select(
+    costs,
+    times,
+    weight_cost,
+    weight_time,
+    population_size=40,
+    generations=60
+):
+    number_of_options = len(costs)
+
+    population = [
+        random.randint(
+            0,
+            number_of_options - 1
+        )
+        for _ in range(population_size)
+    ]
+
+    for _ in range(generations):
+        scores = [
+            objective(
+                mode,
+                costs,
+                times,
+                weight_cost,
+                weight_time
+            )
+            for mode in population
+        ]
+
+        new_population = []
+
+        for _ in range(population_size):
+            first, second = random.sample(
+                range(population_size),
+                2
+            )
+
+            parent = (
+                population[first]
+                if scores[first] < scores[second]
+                else population[second]
+            )
+
+            if random.random() < 0.2:
+                parent = random.randint(
+                    0,
+                    number_of_options - 1
+                )
+
+            new_population.append(parent)
+
+        population = new_population
+
+    return min(
+        population,
+        key=lambda mode: objective(
+            mode,
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+    )
+
+
+# ============================================================
+# 8. Particle Swarm Optimization
+# ============================================================
+
+def pso_select(
+    costs,
+    times,
+    weight_cost,
+    weight_time,
+    number_particles=40,
+    iterations=60
+):
+    number_of_options = len(costs)
+    maximum_index = number_of_options - 1
+
+    positions = [
+        random.uniform(
+            0,
+            maximum_index
+        )
+        for _ in range(number_particles)
+    ]
+
+    velocities = [
+        random.uniform(
+            -1.0,
+            1.0
+        )
+        for _ in range(number_particles)
+    ]
+
+    personal_best_positions = positions[:]
+
+    personal_best_scores = [
+        objective(
+            int(round(position)),
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+        for position in positions
+    ]
+
+    global_best_position = positions[
+        int(np.argmin(personal_best_scores))
+    ]
+
+    global_best_score = min(
+        personal_best_scores
+    )
+
+    for _ in range(iterations):
+        for i in range(number_particles):
+            random_one = random.random()
+            random_two = random.random()
+
+            velocities[i] = (
+                0.7 * velocities[i]
+                +
+                1.5
+                * random_one
+                * (
+                    personal_best_positions[i]
+                    -
+                    positions[i]
+                )
+                +
+                1.5
+                * random_two
+                * (
+                    global_best_position
+                    -
+                    positions[i]
+                )
+            )
+
+            positions[i] = np.clip(
+                positions[i] + velocities[i],
+                0,
+                maximum_index
+            )
+
+            current_index = int(
+                round(positions[i])
+            )
+
+            current_score = objective(
+                current_index,
+                costs,
+                times,
+                weight_cost,
+                weight_time
+            )
+
+            if current_score < personal_best_scores[i]:
+                personal_best_positions[i] = positions[i]
+                personal_best_scores[i] = current_score
+
+                if current_score < global_best_score:
+                    global_best_position = positions[i]
+                    global_best_score = current_score
+
+    return int(
+        round(global_best_position)
+    )
+
+
+# ============================================================
+# 9. Simulated Annealing
+# ============================================================
+
+def sa_select(
+    costs,
+    times,
+    weight_cost,
+    weight_time,
+    initial_temperature=10.0,
+    minimum_temperature=1e-3,
+    cooling_rate=0.92
+):
+    number_of_options = len(costs)
+
+    current_mode = random.randint(
+        0,
+        number_of_options - 1
+    )
+
+    current_score = objective(
+        current_mode,
+        costs,
+        times,
+        weight_cost,
+        weight_time
+    )
+
+    best_mode = current_mode
+    best_score = current_score
+    temperature = initial_temperature
+
+    while temperature > minimum_temperature:
+        next_mode = (
+            current_mode
+            +
+            random.choice([-1, 1])
+        ) % number_of_options
+
+        next_score = objective(
+            next_mode,
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+
+        accept_next = (
+            next_score < current_score
+            or
+            random.random()
+            <
+            np.exp(
+                (current_score - next_score)
+                /
+                temperature
+            )
+        )
+
+        if accept_next:
+            current_mode = next_mode
+            current_score = next_score
+
+            if current_score < best_score:
+                best_mode = current_mode
+                best_score = current_score
+
+        temperature *= cooling_rate
+
+    return best_mode
+
+
+# ============================================================
+# 10. Ant Colony Optimization
+# ============================================================
+
+def aco_select(
+    costs,
+    times,
+    weight_cost,
+    weight_time,
+    number_of_ants=40,
+    iterations=50
+):
+    number_of_options = len(costs)
+
+    pheromone = np.ones(
+        number_of_options
+    )
+
+    best_mode = 0
+    best_score = float("inf")
+
+    for _ in range(iterations):
+        for _ in range(number_of_ants):
+            probabilities = (
+                pheromone
+                /
+                pheromone.sum()
+            )
+
+            selected_mode = np.random.choice(
+                number_of_options,
+                p=probabilities
+            )
+
+            selected_score = objective(
+                selected_mode,
+                costs,
+                times,
+                weight_cost,
+                weight_time
+            )
+
+            if selected_score < best_score:
+                best_mode = selected_mode
+                best_score = selected_score
+
+        pheromone *= 0.9
+
+        pheromone[best_mode] += (
+            1.0
+            /
+            (best_score + 1e-9)
+        )
+
+    return best_mode
+
+
+# ============================================================
+# 11. Ensemble optimizer
+# ============================================================
+
+algorithms = {
+    "GA": ga_select,
+    "PSO": pso_select,
+    "SA": sa_select,
+    "ACO": aco_select
+}
+
+
+def ensemble_select(
+    costs,
+    times,
+    weight_cost,
+    weight_time
+):
+    algorithm_modes = []
+    algorithm_scores = []
+
+    for algorithm_name, algorithm in algorithms.items():
+        selected_mode = algorithm(
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+
+        selected_score = objective(
+            selected_mode,
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+
+        algorithm_modes.append(
+            selected_mode
+        )
+
+        algorithm_scores.append(
+            selected_score
+        )
+
+    mean_score = np.mean(
+        algorithm_scores
+    )
+
+    final_mode = min(
+        range(len(costs)),
+        key=lambda i: abs(
+            objective(
+                i,
+                costs,
+                times,
+                weight_cost,
+                weight_time
+            )
+            -
+            mean_score
+        )
+    )
+
+    return (
+        final_mode,
+        algorithm_modes,
+        algorithm_scores,
+        mean_score
+    )
+
+
+# ============================================================
+# 12. Main transport optimizer
+# ============================================================
+
+def optimize_transport(
+    source_city,
+    destination_city,
+    optimization_type="Minimum Cost",
+    cost_weight=0.5,
+    time_weight=0.5
+):
+    options = build_route_options(
+        source_city,
+        destination_city
+    )
+
+    if options is None:
+        return None, None, None
+
+    result = options.copy()
+
+    costs = result["Cost"].tolist()
+    times = result["Time"].tolist()
+
+    if optimization_type == "Minimum Cost":
+        weight_cost = 1.0
+        weight_time = 0.0
+
+        (
+            best_mode,
+            algorithm_modes,
+            algorithm_scores,
+            mean_score
+        ) = ensemble_select(
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+
+        result["Objective_Value"] = [
+            objective(
+                i,
+                costs,
+                times,
+                weight_cost,
+                weight_time
+            )
+            for i in range(len(result))
+        ]
+
+    elif optimization_type == "Minimum Time":
+        weight_cost = 0.0
+        weight_time = 1.0
+
+        (
+            best_mode,
+            algorithm_modes,
+            algorithm_scores,
+            mean_score
+        ) = ensemble_select(
+            costs,
+            times,
+            weight_cost,
+            weight_time
+        )
+
+        result["Objective_Value"] = [
+            objective(
+                i,
+                costs,
+                times,
+                weight_cost,
+                weight_time
+            )
+            for i in range(len(result))
+        ]
+
+    elif optimization_type == "Balanced":
+        minimum_cost = min(costs)
+        maximum_cost = max(costs)
+
+        minimum_time = min(times)
+        maximum_time = max(times)
+
+        if maximum_cost == minimum_cost:
+            normalized_costs = [
+                0.0
+                for _ in costs
+            ]
+        else:
+            normalized_costs = [
+                (
+                    cost
+                    -
+                    minimum_cost
+                )
+                /
+                (
+                    maximum_cost
+                    -
+                    minimum_cost
+                )
+                for cost in costs
+            ]
+
+        if maximum_time == minimum_time:
+            normalized_times = [
+                0.0
+                for _ in times
+            ]
+        else:
+            normalized_times = [
+                (
+                    time_value
+                    -
+                    minimum_time
+                )
+                /
+                (
+                    maximum_time
+                    -
+                    minimum_time
+                )
+                for time_value in times
+            ]
+
+        result["Normalized_Cost"] = (
+            normalized_costs
+        )
+
+        result["Normalized_Time"] = (
+            normalized_times
+        )
+
+        result["Objective_Value"] = [
+            (
+                cost_weight
+                * normalized_costs[i]
+                +
+                time_weight
+                * normalized_times[i]
+            )
+            for i in range(len(result))
+        ]
+
+        algorithm_modes = []
+        algorithm_scores = []
+
+        for algorithm_name, algorithm in algorithms.items():
+            selected_mode = algorithm(
+                costs,
+                times,
+                cost_weight,
+                time_weight
+            )
+
+            selected_score = (
+                cost_weight
+                * normalized_costs[selected_mode]
+                +
+                time_weight
+                * normalized_times[selected_mode]
+            )
+
+            algorithm_modes.append(
+                selected_mode
+            )
+
+            algorithm_scores.append(
+                selected_score
+            )
+
+        mean_score = np.mean(
+            algorithm_scores
+        )
+
+        best_mode = min(
+            range(len(result)),
+            key=lambda i: abs(
+                result.loc[
+                    i,
+                    "Objective_Value"
+                ]
+                -
+                mean_score
+            )
+        )
+
+    else:
+        raise ValueError(
+            "optimization_type must be "
+            "'Minimum Cost', 'Minimum Time', or 'Balanced'"
+        )
+
+    best_option = result.iloc[
+        best_mode
+    ].copy()
+
+    extra_info = {
+        "algorithm_modes": algorithm_modes,
+        "algorithm_scores": algorithm_scores,
+        "mean_score": mean_score
+    }
+
+    return (
+        result,
+        best_option,
+        extra_info
+    )
+
+
+# ============================================================
+# 13. PQC-style encryption
+# ============================================================
+
+class SimplePRNG:
+    def __init__(self, seed: int):
+        self.state = seed & 0xFFFFFFFF
+
+    def next_u32(self) -> int:
+        self.state = (
+            self.state * 1103515245
+            +
+            12345
+        ) & 0xFFFFFFFF
+
+        return self.state
+
+    def next_bytes(
+        self,
+        number_of_bytes: int
+    ) -> bytes:
+        return bytes(
+            self.next_u32() & 0xFF
+            for _ in range(number_of_bytes)
+        )
+
+
+def derive_key_material(
+    password: str,
+    length: int
+) -> bytes:
+    base_seed = sum(
+        ord(character) * (i + 1)
+        for i, character in enumerate(password)
+    ) & 0xFFFFFFFF
+
+    prng = SimplePRNG(
+        base_seed ^ 0x9E3779B9
+    )
+
+    return prng.next_bytes(length)
+
+
+def pqc_like_encrypt(
+    plaintext: str,
+    password: str
+) -> str:
+    plaintext_bytes = plaintext.encode(
+        "utf-8"
+    )
+
+    length = len(plaintext_bytes)
+
+    key = derive_key_material(
+        password + "key",
+        length
+    )
+
+    noise_seed = sum(
+        ord(character) * (i + 2)
+        for i, character in enumerate(password)
+    ) & 0xFFFFFFFF
+
+    prng = SimplePRNG(
+        noise_seed ^ 0x517CC1B7
+    )
+
+    noise = [
+        (
+            prng.next_u32()
+            %
+            7
+        )
+        -
+        3
+        for _ in range(length)
+    ]
+
+    noisy_bytes = bytes(
+        (
+            plaintext_bytes[i]
+            +
+            noise[i]
+        ) & 0xFF
+        for i in range(length)
+    )
+
+    cipher_bytes = bytes(
+        noisy_bytes[i] ^ key[i]
+        for i in range(length)
+    )
+
+    return base64.urlsafe_b64encode(
+        cipher_bytes
+    ).decode("ascii")
+
+
+def pqc_like_decrypt(
+    cipher_b64: str,
+    password: str
+) -> str:
+    cipher_bytes = base64.urlsafe_b64decode(
+        cipher_b64.encode("ascii")
+    )
+
+    length = len(cipher_bytes)
+
+    key = derive_key_material(
+        password + "key",
+        length
+    )
+
+    noise_seed = sum(
+        ord(character) * (i + 2)
+        for i, character in enumerate(password)
+    ) & 0xFFFFFFFF
+
+    prng = SimplePRNG(
+        noise_seed ^ 0x517CC1B7
+    )
+
+    noise = [
+        (
+            prng.next_u32()
+            %
+            7
+        )
+        -
+        3
+        for _ in range(length)
+    ]
+
+    noisy_bytes = bytes(
+        cipher_bytes[i] ^ key[i]
+        for i in range(length)
+    )
+
+    plaintext_bytes = bytes(
+        (
+            noisy_bytes[i]
+            -
+            noise[i]
+        ) & 0xFF
+        for i in range(length)
+    )
+
+    return plaintext_bytes.decode(
+        "utf-8"
+    )
+
+
+# ============================================================
+# 14. Image-based LSB Steganography
+# ============================================================
+
+def bytes_to_bits(data: bytes):
+    bits = []
+
+    for byte in data:
+        for bit_position in range(7, -1, -1):
+            bits.append(
+                (byte >> bit_position) & 1
+            )
+
+    return bits
+
+
+def bits_to_bytes(bits):
+    data = bytearray()
+
+    for index in range(0, len(bits), 8):
+        byte = 0
+
+        for bit in bits[index:index + 8]:
+            byte = (byte << 1) | bit
+
+        data.append(byte)
+
+    return bytes(data)
+
+
+def create_default_cover_image(
+    width=512,
+    height=512
+):
+    image = Image.new(
+        mode="RGB",
+        size=(width, height),
+        color=(245, 245, 245)
+    )
+
+    return image
+
+
+def get_uploaded_image_bytes():
+    global cover_image_bytes
+
+    uploaded_value = cover_image_upload.value
+
+    # Newer ipywidgets: tuple of uploaded files
+    if isinstance(uploaded_value, tuple):
+        if len(uploaded_value) == 0:
+            return None
+
+        uploaded_item = uploaded_value[0]
+
+        return uploaded_item["content"]
+
+    # Older ipywidgets: dictionary of uploaded files
+    if isinstance(uploaded_value, dict):
+        if len(uploaded_value) == 0:
+            return None
+
+        uploaded_item = list(
+            uploaded_value.values()
+        )[0]
+
+        return uploaded_item["content"]
+
+    return None
+
+
+def get_cover_image():
+    global cover_image_bytes
+
+    if cover_image_bytes is not None:
+        return Image.open(
+            io.BytesIO(cover_image_bytes)
+        ).convert("RGB")
+
+    return create_default_cover_image()
+
+
+def image_stego_embed(
+    cipher: str,
+    cover_image: Image.Image
+) -> Image.Image:
+    payload = cipher.encode("utf-8")
+    payload_length = len(payload)
+
+    header = payload_length.to_bytes(
+        8,
+        byteorder="big"
+    )
+
+    full_data = header + payload
+    bits = bytes_to_bits(full_data)
+
+    image = cover_image.convert("RGB")
+    pixels = list(image.getdata())
+
+    available_bits = len(pixels) * 3
+
+    if len(bits) > available_bits:
+        raise ValueError(
+            "Cover image is too small for the encrypted data. "
+            "Use a larger image."
+        )
+
+    new_pixels = []
+    bit_index = 0
+
+    for red, green, blue in pixels:
+        if bit_index < len(bits):
+            red = (red & 0xFE) | bits[bit_index]
+            bit_index += 1
+
+        if bit_index < len(bits):
+            green = (green & 0xFE) | bits[bit_index]
+            bit_index += 1
+
+        if bit_index < len(bits):
+            blue = (blue & 0xFE) | bits[bit_index]
+            bit_index += 1
+
+        new_pixels.append((red, green, blue))
+
+    stego_image = Image.new(
+        mode="RGB",
+        size=image.size
+    )
+
+    stego_image.putdata(new_pixels)
+
+    return stego_image
+
+
+def image_stego_extract(
+    stego_image: Image.Image
+) -> str:
+    image = stego_image.convert("RGB")
+    pixels = list(image.getdata())
+
+    bits = []
+
+    for red, green, blue in pixels:
+        bits.append(red & 1)
+        bits.append(green & 1)
+        bits.append(blue & 1)
+
+    header_bits = bits[:64]
+    header_bytes = bits_to_bytes(header_bits)
+
+    payload_length = int.from_bytes(
+        header_bytes,
+        byteorder="big"
+    )
+
+    payload_bits = bits[
+        64:64 + (payload_length * 8)
+    ]
+
+    if len(payload_bits) < payload_length * 8:
+        raise ValueError(
+            "Stego image does not contain complete encrypted data."
+        )
+
+    payload = bits_to_bytes(payload_bits)
+
+    return payload.decode("utf-8")
+
+
+def save_stego_image(
+    stego_image: Image.Image,
+    filename="stego_transport_image.png"
+):
+    output_path = os.path.join(
+        "/kaggle/working/",
+        filename
+    )
+
+    stego_image.save(
+        output_path,
+        format="PNG"
+    )
+
+    return output_path
+
+
+def image_to_base64(
+    image: Image.Image
+) -> str:
+    buffer = io.BytesIO()
+
+    image.save(
+        buffer,
+        format="PNG"
+    )
+
+    return base64.b64encode(
+        buffer.getvalue()
+    ).decode("ascii")
+
+
+def base64_to_image(
+    image_b64: str
+) -> Image.Image:
+    image_bytes = base64.b64decode(
+        image_b64.encode("ascii")
+    )
+
+    return Image.open(
+        io.BytesIO(image_bytes)
+    )
+
+
+# ============================================================
+# 15. Widgets
+# ============================================================
+
+source_dropdown = widgets.Dropdown(
+    options=cities,
+    description="Starting city:",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+destination_dropdown = widgets.Dropdown(
+    options=cities,
+    description="Ending city:",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+optimization_dropdown = widgets.Dropdown(
+    options=[
+        "Minimum Cost",
+        "Minimum Time",
+        "Balanced"
+    ],
+    value="Minimum Cost",
+    description="Optimize for:",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+cost_weight_slider = widgets.FloatSlider(
+    value=0.5,
+    min=0.0,
+    max=1.0,
+    step=0.05,
+    description="Cost weight:",
+    readout_format=".2f",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+time_weight_slider = widgets.FloatSlider(
+    value=0.5,
+    min=0.0,
+    max=1.0,
+    step=0.05,
+    description="Time weight:",
+    readout_format=".2f",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+calculate_button = widgets.Button(
+    description="Find Optimal Transport",
+    button_style="success",
+    icon="search",
+    layout=widgets.Layout(
+        width="260px",
+        height="42px"
+    )
+)
+
+password_text = widgets.Password(
+    value="",
+    description="Password:",
+    placeholder="Enter secret password",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+cover_image_upload = widgets.FileUpload(
+    accept="image/*",
+    multiple=False,
+    description="Upload cover image",
+    layout=widgets.Layout(
+        width="450px"
+    )
+)
+
+encrypt_button = widgets.Button(
+    description="Encrypt Selected Row",
+    button_style="warning",
+    icon="lock",
+    layout=widgets.Layout(
+        width="260px",
+        height="42px"
+    )
+)
+
+decrypt_button = widgets.Button(
+    description="Decrypt from Stego Image",
+    button_style="info",
+    icon="unlock",
+    layout=widgets.Layout(
+        width="260px",
+        height="42px"
+    )
+)
+
+cloud_servers_slider = widgets.IntSlider(
+    value=3,
+    min=1,
+    max=10,
+    step=1,
+    description="Virtual cloud servers:",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+server_capacity_slider = widgets.IntSlider(
+    value=1,
+    min=1,
+    max=5,
+    step=1,
+    description="Capacity per server:",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+cloud_requests_slider = widgets.IntSlider(
+    value=20,
+    min=1,
+    max=100,
+    step=1,
+    description="Number of requests:",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+request_interval_slider = widgets.FloatSlider(
+    value=0.5,
+    min=0.0,
+    max=5.0,
+    step=0.1,
+    description="Request interval:",
+    readout_format=".1f",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+cloud_processing_slider = widgets.FloatSlider(
+    value=1.0,
+    min=0.1,
+    max=10.0,
+    step=0.1,
+    description="VM processing overhead:",
+    readout_format=".1f",
+    layout=widgets.Layout(
+        width="450px"
+    ),
+    style={
+        "description_width": "initial"
+    }
+)
+
+run_cloud_button = widgets.Button(
+    description="Run SimPy Cloud Test",
+    button_style="primary",
+    icon="cloud",
+    layout=widgets.Layout(
+        width="260px",
+        height="42px"
+    )
+)
+
+output = widgets.Output()
+
+
+# ============================================================
+# 16. Global application state
+# ============================================================
+
+last_result_df = None
+selected_row_data = None
+selected_mode_str = None
+selected_route_data = None
+
+cover_image_bytes = None
+last_stego_image_path = None
+
+
+# ============================================================
+# 17. Utility functions
+# ============================================================
+
+def convert_to_json_value(value):
+    if isinstance(value, np.generic):
+        return value.item()
+
+    if pd.isna(value):
+        return None
+
+    return value
+
+
+def format_table_value(
+    column_name,
+    value
+):
+    if value is None:
+        return ""
+
+    if column_name == "Cost":
+        return f"₹{float(value):,.2f}"
+
+    if column_name == "Time":
+        return f"{float(value):,.2f} hours"
+
+    if column_name in [
+        "Normalized_Cost",
+        "Normalized_Time",
+        "Objective_Value"
+    ]:
+        return f"{float(value):,.4f}"
+
+    return str(value)
+
+
+def validate_selected_route():
+    if selected_row_data is None:
+        return (
+            False,
+            "No transport row selected. First click "
+            "'Find Optimal Transport', then click "
+            "'Choose' inside the output table."
+        )
+
+    if selected_route_data is None:
+        return (
+            False,
+            "No route data found. Please choose the "
+            "transport row again."
+        )
+
+    return True, ""
+
+
+# ============================================================
+# 18. In-table row selection
+# ============================================================
+
+def on_table_row_selected(button):
+    global selected_row_data
+    global selected_mode_str
+    global selected_route_data
+
+    selected_row_data = button.row_data.copy()
+
+    selected_mode_str = str(
+        selected_row_data.get(
+            "Mode",
+            ""
+        )
+    )
+
+    selected_route_data = {
+        "Source_City": source_dropdown.value,
+        "Destination_City": destination_dropdown.value,
+        "Optimization_Type": optimization_dropdown.value,
+        "Cost_Weight": cost_weight_slider.value,
+        "Time_Weight": time_weight_slider.value,
+        "Selected_Row": selected_row_data
+    }
+
+    with output:
+        clear_output()
+
+        print("Selected transport row")
+        print("----------------------")
+
+        print(
+            "Source city: "
+            +
+            str(
+                selected_route_data[
+                    "Source_City"
+                ]
+            )
+        )
+
+        print(
+            "Destination city: "
+            +
+            str(
+                selected_route_data[
+                    "Destination_City"
+                ]
+            )
+        )
+
+        print(
+            "Optimization: "
+            +
+            str(
+                selected_route_data[
+                    "Optimization_Type"
+                ]
+            )
+        )
+
+        print()
+
+        for key, value in selected_row_data.items():
+            print(
+                str(key)
+                +
+                ": "
+                +
+                str(value)
+            )
+
+        print()
+        print(
+            "Selected row is ready for image steganography "
+            "and SimPy cloud testing."
+        )
+
+
+# ============================================================
+# 19. Create interactive output table
+# ============================================================
+
+def create_interactive_result_table(
+    result_df
+):
+    display_columns = [
+        "Mode",
+        "Transport_Type",
+        "Number_of_Modes",
+        "Component_Modes",
+        "Cost",
+        "Time",
+        "Objective_Value"
+    ]
+
+    optional_columns = [
+        "Mode_Numbers",
+        "Normalized_Cost",
+        "Normalized_Time"
+    ]
+
+    for column_name in optional_columns:
+        if column_name in result_df.columns:
+            display_columns.append(
+                column_name
+            )
+
+    display_columns = [
+        column_name
+        for column_name in display_columns
+        if column_name in result_df.columns
+    ]
+
+    display_df = result_df[
+        display_columns
+    ].copy()
+
+    if "Objective_Value" in display_df.columns:
+        display_df = display_df.sort_values(
+            "Objective_Value"
+        )
+
+    display_df = display_df.reset_index(
+        drop=True
+    )
+
+    table_columns = display_columns + [
+        "Select"
+    ]
+
+    table = widgets.GridspecLayout(
+        len(display_df) + 1,
+        len(table_columns),
+        width="1500px"
+    )
+
+    for column_index, column_name in enumerate(
+        table_columns
+    ):
+        table[0, column_index] = widgets.HTML(
+            value=(
+                "<div style='"
+                "font-weight:bold;"
+                "background-color:#1f4e78;"
+                "color:white;"
+                "padding:8px;"
+                "text-align:center;"
+                "white-space:nowrap;"
+                "'>"
+                +
+                str(column_name)
+                +
+                "</div>"
+            )
+        )
+
+    for row_index in range(len(display_df)):
+        row = display_df.iloc[
+            row_index
+        ]
+
+        complete_row = {}
+
+        for column_name in display_columns:
+            complete_row[column_name] = (
+                convert_to_json_value(
+                    row[column_name]
+                )
+            )
+
+        for column_index, column_name in enumerate(
+            display_columns
+        ):
+            formatted_value = format_table_value(
+                column_name,
+                row[column_name]
+            )
+
+            table[
+                row_index + 1,
+                column_index
+            ] = widgets.HTML(
+                value=(
+                    "<div style='"
+                    "border:1px solid #d9d9d9;"
+                    "padding:7px;"
+                    "text-align:center;"
+                    "min-height:25px;"
+                    "white-space:nowrap;"
+                    "'>"
+                    +
+                    formatted_value
+                    +
+                    "</div>"
+                )
+            )
+
+        choose_button = widgets.Button(
+            description="Choose",
+            tooltip=str(
+                complete_row.get(
+                    "Mode",
+                    ""
+                )
+            ),
+            button_style="primary",
+            layout=widgets.Layout(
+                width="90px",
+                height="30px"
+            )
+        )
+
+        choose_button.row_data = complete_row
+
+        choose_button.on_click(
+            on_table_row_selected
+        )
+
+        table[
+            row_index + 1,
+            len(display_columns)
+        ] = choose_button
+
+    return table
+
+
+# ============================================================
+# 20. Optimization widget behavior
+# ============================================================
+
+def show_optimization_interface(change=None):
+    is_balanced = (
+        optimization_dropdown.value
+        ==
+        "Balanced"
+    )
+
+    cost_weight_slider.disabled = (
+        not is_balanced
+    )
+
+    time_weight_slider.disabled = (
+        not is_balanced
+    )
+
+    if is_balanced:
+        total_weight = (
+            cost_weight_slider.value
+            +
+            time_weight_slider.value
+        )
+
+        if total_weight == 0:
+            cost_weight_slider.value = 0.5
+            time_weight_slider.value = 0.5
+
+
+def normalize_weights(change=None):
+    if optimization_dropdown.value != "Balanced":
+        return
+
+    changed_widget = change["owner"]
+
+    if changed_widget == cost_weight_slider:
+        time_weight_slider.value = round(
+            1.0
+            -
+            cost_weight_slider.value,
+            2
+        )
+
+    elif changed_widget == time_weight_slider:
+        cost_weight_slider.value = round(
+            1.0
+            -
+            time_weight_slider.value,
+            2
+        )
+
+
+# ============================================================
+# 21. Calculate transport optimization
+# ============================================================
+
+def calculate_optimal_transport(button):
+    global last_result_df
+    global selected_row_data
+    global selected_mode_str
+    global selected_route_data
+
+    with output:
+        clear_output()
+
+        source = source_dropdown.value
+        destination = destination_dropdown.value
+        optimization_type = (
+            optimization_dropdown.value
+        )
+
+        if source == destination:
+            print(
+                "Please select different starting "
+                "and ending cities."
+            )
+            return
+
+        result = optimize_transport(
+            source_city=source,
+            destination_city=destination,
+            optimization_type=optimization_type,
+            cost_weight=cost_weight_slider.value,
+            time_weight=time_weight_slider.value
+        )
+
+        if result[0] is None:
+            print(
+                "No route found from "
+                +
+                str(source)
+                +
+                " to "
+                +
+                str(destination)
+                +
+                "."
+            )
+            return
+
+        result_df, best_option, extra_info = result
+
+        last_result_df = result_df
+
+        selected_row_data = None
+        selected_mode_str = None
+        selected_route_data = None
+
+        algorithm_modes = extra_info[
+            "algorithm_modes"
+        ]
+
+        algorithm_scores = extra_info[
+            "algorithm_scores"
+        ]
+
+        mean_score = extra_info[
+            "mean_score"
+        ]
+
+        print(
+            "Route: "
+            +
+            str(source)
+            +
+            " → "
+            +
+            str(destination)
+        )
+
+        print(
+            "Optimization: "
+            +
+            str(optimization_type)
+        )
+
+        print(
+            "Total single/hybrid options: "
+            +
+            str(len(result_df))
+        )
+
+        print()
+        print("Hybrid ensemble results")
+        print("----------------------")
+
+        algorithm_names = [
+            "GA",
+            "PSO",
+            "SA",
+            "ACO"
+        ]
+
+        for name, mode_index, score in zip(
+            algorithm_names,
+            algorithm_modes,
+            algorithm_scores
+        ):
+            mode_name = result_df.iloc[
+                mode_index
+            ]["Mode"]
+
+            print(
+                name
+                +
+                ": "
+                +
+                str(mode_name)
+                +
+                ", Score = "
+                +
+                str(round(score, 4))
+            )
+
+        print(
+            "Mean ensemble score: "
+            +
+            str(round(mean_score, 4))
+        )
+
+        print()
+        print("Final ensemble decision")
+        print("-----------------------")
+
+        for key, value in best_option.items():
+            print(
+                str(key)
+                +
+                ": "
+                +
+                str(value)
+            )
+
+        print()
+        print(
+            "Click Choose inside the Select column "
+            "before running encryption or SimPy."
+        )
+
+        display(
+            create_interactive_result_table(
+                result_df
+            )
+        )
+
+
+# ============================================================
+# 22. Encrypt selected row into stego image
+# ============================================================
+
+def encrypt_selected_row(button):
+    global cover_image_bytes
+    global last_stego_image_path
+
+    with output:
+        clear_output()
+
+        valid, message = (
+            validate_selected_route()
+        )
+
+        if not valid:
+            print(message)
+            return
+
+        password = password_text.value.strip()
+
+        if len(password) < 4:
+            print(
+                "Please enter a password of at least "
+                "4 characters."
+            )
+            return
+
+        cover_image_bytes = get_uploaded_image_bytes()
+
+        if cover_image_bytes is None:
+            print(
+                "No cover image uploaded. "
+                "A default plain image will be used."
+            )
+
+        cover_image = get_cover_image()
+
+        clean_row_data = {}
+
+        for key, value in selected_row_data.items():
+            clean_row_data[key] = (
+                convert_to_json_value(value)
+            )
+
+        secret_json = json.dumps(
+            clean_row_data,
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
+
+        cipher = pqc_like_encrypt(
+            secret_json,
+            password
+        )
+
+        try:
+            stego_image = image_stego_embed(
+                cipher=cipher,
+                cover_image=cover_image
+            )
+
+            last_stego_image_path = save_stego_image(
+                stego_image
+            )
+
+        except Exception as error:
+            print(
+                "Image steganography failed: "
+                +
+                str(error)
+            )
+            return
+
+        print(
+            "Complete selected row encrypted and "
+            "hidden inside the cover image."
+        )
+
+        print()
+        print("Selected row:")
+        display(
+            pd.DataFrame([
+                clean_row_data
+            ])
+        )
+
+        print()
+        print("Ciphertext:")
+        print(cipher)
+
+        print()
+        print("Stego image saved to:")
+        print(last_stego_image_path)
+
+        print()
+        print(
+            "Download the generated PNG from /kaggle/working/. "
+            "Upload the same PNG to decrypt it."
+        )
+
+
+# ============================================================
+# 23. Decrypt selected row from stego image
+# ============================================================
+
+def decrypt_from_stego_image(button):
+    with output:
+        clear_output()
+
+        password = password_text.value.strip()
+
+        if len(password) < 4:
+            print(
+                "Please enter a password of at least "
+                "4 characters."
+            )
+            return
+
+        stego_image_bytes = get_uploaded_image_bytes()
+
+        if stego_image_bytes is None:
+            print(
+                "Please upload the stego PNG image "
+                "before decryption."
+            )
+            return
+
+        try:
+            stego_image = Image.open(
+                io.BytesIO(stego_image_bytes)
+            )
+
+            cipher = image_stego_extract(
+                stego_image
+            )
+
+            decrypted_json = pqc_like_decrypt(
+                cipher,
+                password
+            )
+
+            decrypted_row = json.loads(
+                decrypted_json
+            )
+
+        except Exception as error:
+            print(
+                "Decryption failed: "
+                +
+                str(error)
+            )
+            return
+
+        print(
+            "Complete row decrypted successfully "
+            "from the stego image."
+        )
+
+        print()
+        print("Decrypted JSON text:")
+        print(decrypted_json)
+
+        print()
+        print("Decrypted row:")
+        display(
+            pd.DataFrame([
+                decrypted_row
+            ])
+        )
+
+
+# ============================================================
+# 24. SimPy result data model
+# ============================================================
+
+@dataclass
+class CloudRequestResult:
+    request_id: int
+
+    source_city: str
+    destination_city: str
+    optimization_type: str
+
+    selected_mode: str
+    transport_type: str
+    component_modes: str
+
+    total_cost: float
+    total_time: float
+    objective_value: float
+
+    cloud_vm: str
+
+    arrival_time: float
+    service_start_time: float
+    completion_time: float
+
+    queue_wait_time: float
+    processing_time: float
+    total_response_time: float
+
+    encrypted: bool
+    encryption_time: float
+
+    ciphertext: str
+    stego_image_b64: str
+    decrypted_text: str
+    decrypted_mode: str
+    decryption_success: bool
+
+    status: str
+
+
+# ============================================================
+# 25. SimPy virtual cloud server
+# ============================================================
+
+class VirtualCloudServer:
+    def __init__(
+        self,
+        env,
+        server_name,
+        capacity=1,
+        base_processing_time=1.0
+    ):
+        self.env = env
+        self.server_name = server_name
+
+        self.base_processing_time = (
+            base_processing_time
+        )
+
+        self.resource = simpy.Resource(
+            env,
+            capacity=capacity
+        )
+
+        self.total_busy_time = 0.0
+        self.completed_requests = 0
+
+    def process_selected_transport(
+        self,
+        request_id,
+        selected_route_data,
+        password,
+        encrypt_row=True
+    ):
+        arrival_time = self.env.now
+
+        selected_row = selected_route_data[
+            "Selected_Row"
+        ]
+
+        source_city = selected_route_data[
+            "Source_City"
+        ]
+
+        destination_city = selected_route_data[
+            "Destination_City"
+        ]
+
+        optimization_type = selected_route_data[
+            "Optimization_Type"
+        ]
+
+        with self.resource.request() as request:
+            yield request
+
+            service_start_time = self.env.now
+
+            queue_wait_time = (
+                service_start_time
+                -
+                arrival_time
+            )
+
+            yield self.env.timeout(
+                self.base_processing_time
+            )
+
+            selected_mode = str(
+                selected_row.get(
+                    "Mode",
+                    ""
+                )
+            )
+
+            transport_type = str(
+                selected_row.get(
+                    "Transport_Type",
+                    ""
+                )
+            )
+
+            component_modes = str(
+                selected_row.get(
+                    "Component_Modes",
+                    selected_mode
+                )
+            )
+
+            total_cost = float(
+                selected_row.get(
+                    "Cost",
+                    0.0
+                )
+            )
+
+            total_time = float(
+                selected_row.get(
+                    "Time",
+                    0.0
+                )
+            )
+
+            objective_value = float(
+                selected_row.get(
+                    "Objective_Value",
+                    0.0
+                )
+            )
+
+            encrypted = False
+            encryption_time = 0.0
+
+            ciphertext = ""
+            stego_image_b64 = ""
+            decrypted_text = ""
+            decrypted_mode = ""
+            decryption_success = False
+
+            if encrypt_row:
+                encryption_start = (
+                    time.perf_counter()
+                )
+
+                clean_row = {}
+
+                for key, value in selected_row.items():
+                    clean_row[key] = (
+                        convert_to_json_value(
+                            value
+                        )
+                    )
+
+                secret_json = json.dumps(
+                    clean_row,
+                    ensure_ascii=False,
+                    separators=(",", ":")
+                )
+
+                ciphertext = pqc_like_encrypt(
+                    secret_json,
+                    password
+                )
+
+                cover_image = get_cover_image()
+
+                stego_image = image_stego_embed(
+                    cipher=ciphertext,
+                    cover_image=cover_image
+                )
+
+                stego_image_b64 = image_to_base64(
+                    stego_image
+                )
+
+                encryption_time = (
+                    time.perf_counter()
+                    -
+                    encryption_start
+                )
+
+                encrypted = len(
+                    stego_image_b64
+                ) > 0
+
+                try:
+                    recovered_image = base64_to_image(
+                        stego_image_b64
+                    )
+
+                    extracted_cipher = image_stego_extract(
+                        recovered_image
+                    )
+
+                    decrypted_text = (
+                        pqc_like_decrypt(
+                            extracted_cipher,
+                            password
+                        )
+                    )
+
+                    decrypted_row = json.loads(
+                        decrypted_text
+                    )
+
+                    decrypted_mode = str(
+                        decrypted_row.get(
+                            "Mode",
+                            ""
+                        )
+                    )
+
+                    original_json = json.dumps(
+                        clean_row,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":")
+                    )
+
+                    recovered_json = json.dumps(
+                        decrypted_row,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":")
+                    )
+
+                    decryption_success = (
+                        original_json
+                        ==
+                        recovered_json
+                    )
+
+                except Exception as error:
+                    decrypted_text = (
+                        "DECRYPTION_ERROR: "
+                        +
+                        str(error)
+                    )
+
+                    decrypted_mode = ""
+                    decryption_success = False
+
+            simulated_work_time = (
+                max(
+                    0.1,
+                    total_time * 0.05
+                )
+                +
+                max(
+                    0.1,
+                    len(selected_row) * 0.01
+                )
+            )
+
+            yield self.env.timeout(
+                simulated_work_time
+            )
+
+            completion_time = self.env.now
+
+            processing_time = (
+                completion_time
+                -
+                service_start_time
+            )
+
+            total_response_time = (
+                completion_time
+                -
+                arrival_time
+            )
+
+            self.total_busy_time += (
+                processing_time
+            )
+
+            self.completed_requests += 1
+
+            return CloudRequestResult(
+                request_id=request_id,
+                source_city=source_city,
+                destination_city=destination_city,
+                optimization_type=optimization_type,
+                selected_mode=selected_mode,
+                transport_type=transport_type,
+                component_modes=component_modes,
+                total_cost=total_cost,
+                total_time=total_time,
+                objective_value=objective_value,
+                cloud_vm=self.server_name,
+                arrival_time=arrival_time,
+                service_start_time=service_start_time,
+                completion_time=completion_time,
+                queue_wait_time=queue_wait_time,
+                processing_time=processing_time,
+                total_response_time=total_response_time,
+                encrypted=encrypted,
+                encryption_time=encryption_time,
+                ciphertext=ciphertext,
+                stego_image_b64=stego_image_b64,
+                decrypted_text=decrypted_text,
+                decrypted_mode=decrypted_mode,
+                decryption_success=decryption_success,
+                status="COMPLETED"
+            )
+
+
+# ============================================================
+# 26. SimPy virtual cloud data center
+# ============================================================
+
+class VirtualCloudDataCenter:
+    def __init__(
+        self,
+        env,
+        number_of_servers=3,
+        server_capacity=1,
+        base_processing_time=1.0
+    ):
+        self.env = env
+
+        self.servers = [
+            VirtualCloudServer(
+                env=env,
+                server_name=f"Cloud-VM-{i + 1}",
+                capacity=server_capacity,
+                base_processing_time=base_processing_time
+            )
+            for i in range(number_of_servers)
+        ]
+
+        self.results = []
+        self.next_server_index = 0
+
+    def choose_server(self):
+        selected_server = self.servers[
+            self.next_server_index
+            %
+            len(self.servers)
+        ]
+
+        self.next_server_index += 1
+
+        return selected_server
+
+    def submit_selected_transport(
+        self,
+        request_id,
+        selected_route_data,
+        password,
+        encrypt_row=True
+    ):
+        server = self.choose_server()
+
+        result = yield self.env.process(
+            server.process_selected_transport(
+                request_id=request_id,
+                selected_route_data=selected_route_data,
+                password=password,
+                encrypt_row=encrypt_row
+            )
+        )
+
+        self.results.append(
+            asdict(result)
+        )
+
+
+# ============================================================
+# 27. Generate selected-row cloud requests
+# ============================================================
+
+def selected_transport_request_generator(
+    env,
+    cloud,
+    selected_route_data,
+    number_of_requests,
+    request_interval,
+    password,
+    encrypt_row=True
+):
+    for request_id in range(
+        1,
+        number_of_requests + 1
+    ):
+        env.process(
+            cloud.submit_selected_transport(
+                request_id=request_id,
+                selected_route_data=selected_route_data,
+                password=password,
+                encrypt_row=encrypt_row
+            )
+        )
+
+        yield env.timeout(
+            request_interval
+        )
+
+
+# ============================================================
+# 28. Run selected transport in SimPy cloud
+# ============================================================
+
+def run_selected_transport_cloud_simulation(
+    selected_route_data,
+    number_of_requests,
+    number_of_servers,
+    server_capacity,
+    base_processing_time,
+    request_interval,
+    password,
+    encrypt_row=True
+):
+    env = simpy.Environment()
+
+    cloud = VirtualCloudDataCenter(
+        env=env,
+        number_of_servers=number_of_servers,
+        server_capacity=server_capacity,
+        base_processing_time=base_processing_time
+    )
+
+    env.process(
+        selected_transport_request_generator(
+            env=env,
+            cloud=cloud,
+            selected_route_data=selected_route_data,
+            number_of_requests=number_of_requests,
+            request_interval=request_interval,
+            password=password,
+            encrypt_row=encrypt_row
+        )
+    )
+
+    env.run()
+
+    results_df = pd.DataFrame(
+        cloud.results
+    )
+
+    return results_df, cloud
+
+
+# ============================================================
+# 29. SimPy summary
+# ============================================================
+
+def summarize_selected_cloud_results(
+    results_df,
+    cloud
+):
+    if results_df.empty:
+        return pd.DataFrame([
+            {
+                "Metric": "Total Requests",
+                "Value": 0
+            }
+        ])
+
+    total_requests = len(
+        results_df
+    )
+
+    completed_requests = int(
+        (
+            results_df["status"]
+            ==
+            "COMPLETED"
+        ).sum()
+    )
+
+    failed_requests = int(
+        (
+            results_df["status"]
+            !=
+            "COMPLETED"
+        ).sum()
+    )
+
+    successful_decryptions = int(
+        results_df[
+            "decryption_success"
+        ].sum()
+    )
+
+    average_queue_wait = float(
+        results_df[
+            "queue_wait_time"
+        ].mean()
+    )
+
+    average_processing_time = float(
+        results_df[
+            "processing_time"
+        ].mean()
+    )
+
+    average_response_time = float(
+        results_df[
+            "total_response_time"
+        ].mean()
+    )
+
+    maximum_response_time = float(
+        results_df[
+            "total_response_time"
+        ].max()
+    )
+
+    total_simulated_time = float(
+        results_df[
+            "completion_time"
+        ].max()
+    )
+
+    if total_simulated_time > 0:
+        throughput = (
+            completed_requests
+            /
+            total_simulated_time
+        )
+    else:
+        throughput = 0.0
+
+    encryption_rate = float(
+        results_df[
+            "encrypted"
+        ].mean()
+        *
+        100
+    )
+
+    if completed_requests > 0:
+        decryption_success_rate = (
+            successful_decryptions
+            /
+            completed_requests
+            *
+            100
+        )
+    else:
+        decryption_success_rate = 0.0
+
+    total_capacity = sum(
+        server.resource.capacity
+        for server in cloud.servers
+    )
+
+    total_busy_time = sum(
+        server.total_busy_time
+        for server in cloud.servers
+    )
+
+    if total_simulated_time > 0:
+        cloud_utilization = (
+            total_busy_time
+            /
+            (
+                total_capacity
+                *
+                total_simulated_time
+            )
+            *
+            100
+        )
+    else:
+        cloud_utilization = 0.0
+
+    summary = [
+        {
+            "Metric": "Total Requests",
+            "Value": total_requests
+        },
+        {
+            "Metric": "Completed Requests",
+            "Value": completed_requests
+        },
+        {
+            "Metric": "Failed Requests",
+            "Value": failed_requests
+        },
+        {
+            "Metric": "Average Queue Wait",
+            "Value": round(
+                average_queue_wait,
+                4
+            )
+        },
+        {
+            "Metric": "Average Processing Time",
+            "Value": round(
+                average_processing_time,
+                4
+            )
+        },
+        {
+            "Metric": "Average Response Time",
+            "Value": round(
+                average_response_time,
+                4
+            )
+        },
+        {
+            "Metric": "Maximum Response Time",
+            "Value": round(
+                maximum_response_time,
+                4
+            )
+        },
+        {
+            "Metric": "Total Simulated Time",
+            "Value": round(
+                total_simulated_time,
+                4
+            )
+        },
+        {
+            "Metric": "Throughput",
+            "Value": round(
+                throughput,
+                4
+            )
+        },
+        {
+            "Metric": "Encryption Rate (%)",
+            "Value": round(
+                encryption_rate,
+                4
+            )
+        },
+        {
+            "Metric": "Successful Decryptions",
+            "Value": successful_decryptions
+        },
+        {
+            "Metric": "Decryption Success Rate (%)",
+            "Value": round(
+                decryption_success_rate,
+                4
+            )
+        },
+        {
+            "Metric": "Cloud Utilization (%)",
+            "Value": round(
+                cloud_utilization,
+                4
+            )
+        }
+    ]
+
+    return pd.DataFrame(
+        summary
+    )
+
+
+# ============================================================
+# 30. SimPy cloud test callback
+# ============================================================
+
+def run_cloud_simulation(button):
+    valid, message = (
+        validate_selected_route()
+    )
+
+    with output:
+        clear_output()
+
+        if not valid:
+            print(message)
+            return
+
+        password = password_text.value.strip()
+
+        if len(password) < 4:
+            password = "cloud-test-password"
+
+        selected_mode = selected_row_data.get(
+            "Mode",
+            ""
+        )
+
+        print(
+            "Running SimPy cloud test for selected row"
+        )
+        print(
+            "-----------------------------------------"
+        )
+
+        print(
+            "Selected mode: "
+            +
+            str(selected_mode)
+        )
+
+        print(
+            "Transport type: "
+            +
+            str(
+                selected_row_data.get(
+                    "Transport_Type",
+                    ""
+                )
+            )
+        )
+
+        print(
+            "Component modes: "
+            +
+            str(
+                selected_row_data.get(
+                    "Component_Modes",
+                    ""
+                )
+            )
+        )
+
+        print(
+            "Source city: "
+            +
+            str(
+                selected_route_data[
+                    "Source_City"
+                ]
+            )
+        )
+
+        print(
+            "Destination city: "
+            +
+            str(
+                selected_route_data[
+                    "Destination_City"
+                ]
+            )
+        )
+
+        print()
+        print(
+            "Virtual cloud servers: "
+            +
+            str(
+                cloud_servers_slider.value
+            )
+        )
+
+        print(
+            "Capacity per server: "
+            +
+            str(
+                server_capacity_slider.value
+            )
+        )
+
+        print(
+            "Simulated requests: "
+            +
+            str(
+                cloud_requests_slider.value
+            )
+        )
+
+        print()
+
+        start_time = time.perf_counter()
+
+        results_df, cloud = (
+            run_selected_transport_cloud_simulation(
+                selected_route_data=selected_route_data,
+                number_of_requests=(
+                    cloud_requests_slider.value
+                ),
+                number_of_servers=(
+                    cloud_servers_slider.value
+                ),
+                server_capacity=(
+                    server_capacity_slider.value
+                ),
+                base_processing_time=(
+                    cloud_processing_slider.value
+                ),
+                request_interval=(
+                    request_interval_slider.value
+                ),
+                password=password,
+                encrypt_row=True
+            )
+        )
+
+        actual_execution_time = (
+            time.perf_counter()
+            -
+            start_time
+        )
+
+        summary_df = (
+            summarize_selected_cloud_results(
+                results_df,
+                cloud
+            )
+        )
+
+        print()
+        print(
+            "SimPy cloud test completed."
+        )
+
+        print(
+            "Actual Python execution time: "
+            +
+            str(
+                round(
+                    actual_execution_time,
+                    4
+                )
+            )
+            +
+            " seconds"
+        )
+
+        print()
+        print("Cloud performance summary")
+        print("-------------------------")
+
+        display(
+            summary_df
+        )
+
+        print()
+        print("Selected row used for cloud test")
+        print("---------------------------------")
+
+        display(
+            pd.DataFrame([
+                selected_row_data
+            ])
+        )
+
+        if not results_df.empty:
+            first_result = results_df.iloc[0]
+
+            print()
+            print("Image steganography details")
+            print("---------------------------")
+
+            print(
+                "Ciphertext:"
+            )
+
+            print(
+                first_result[
+                    "ciphertext"
+                ]
+            )
+
+            print()
+            print(
+                "Stego image embedded successfully:"
+            )
+
+            print(
+                first_result[
+                    "encrypted"
+                ]
+            )
+
+            print()
+            print(
+                "Decrypted JSON text:"
+            )
+
+            print(
+                first_result[
+                    "decrypted_text"
+                ]
+            )
+
+            print()
+            print(
+                "Decrypted mode:"
+            )
+
+            print(
+                first_result[
+                    "decrypted_mode"
+                ]
+            )
+
+            print()
+            print(
+                "Decryption successful:"
+            )
+
+            print(
+                first_result[
+                    "decryption_success"
+                ]
+            )
+
+        print()
+        print("Request-level cloud results")
+        print("---------------------------")
+
+        request_columns = [
+            "request_id",
+            "cloud_vm",
+            "selected_mode",
+            "transport_type",
+            "component_modes",
+            "total_cost",
+            "total_time",
+            "arrival_time",
+            "service_start_time",
+            "completion_time",
+            "queue_wait_time",
+            "processing_time",
+            "total_response_time",
+            "encrypted",
+            "encryption_time",
+            "decrypted_mode",
+            "decryption_success",
+            "status"
+        ]
+
+        request_columns = [
+            column
+            for column in request_columns
+            if column in results_df.columns
+        ]
+
+        display(
+            results_df[
+                request_columns
+            ]
+        )
+
+        print()
+        print(
+            "Complete encryption and decryption "
+            "details per request"
+        )
+        print(
+            "----------------------------------------"
+        )
+
+        security_columns = [
+            "request_id",
+            "cloud_vm",
+            "ciphertext",
+            "stego_image_b64",
+            "decrypted_text",
+            "decrypted_mode",
+            "decryption_success"
+        ]
+
+        security_columns = [
+            column
+            for column in security_columns
+            if column in results_df.columns
+        ]
+
+        display(
+            results_df[
+                security_columns
+            ]
+        )
+
+
+# ============================================================
+# 31. Register callbacks
+# ============================================================
+
+optimization_dropdown.observe(
+    show_optimization_interface,
+    names="value"
+)
+
+cost_weight_slider.observe(
+    normalize_weights,
+    names="value"
+)
+
+time_weight_slider.observe(
+    normalize_weights,
+    names="value"
+)
+
+calculate_button.on_click(
+    calculate_optimal_transport
+)
+
+encrypt_button.on_click(
+    encrypt_selected_row
+)
+
+decrypt_button.on_click(
+    decrypt_from_stego_image
+)
+
+run_cloud_button.on_click(
+    run_cloud_simulation
+)
+
+show_optimization_interface()
+
+
+# ============================================================
+# 32. Render complete interface
+# ============================================================
+
+display(
+    widgets.VBox([
+        widgets.HTML(
+            "<h2>"
+            "All-India Transport Optimizer"
+            "</h2>"
+        ),
+
+        widgets.HTML(
+            "<p>"
+            "Single modes and all possible hybrid "
+            "transport combinations."
+            "</p>"
+        ),
+
+        source_dropdown,
+        destination_dropdown,
+        optimization_dropdown,
+        cost_weight_slider,
+        time_weight_slider,
+        calculate_button,
+
+        widgets.HTML(
+            "<h3>"
+            "Full Row Image Steganography + "
+            "PQC-style Encryption"
+            "</h3>"
+        ),
+
+        widgets.HTML(
+            "<p>"
+            "Upload a cover image, select a transport row, "
+            "then encrypt it. The encrypted data is hidden "
+            "in the image LSBs and saved as a PNG."
+            "</p>"
+        ),
+
+        password_text,
+        cover_image_upload,
+
+        widgets.HBox([
+            encrypt_button,
+            decrypt_button
+        ]),
+
+        widgets.HTML(
+            "<h3>"
+            "SimPy Virtual Cloud Test"
+            "</h3>"
+        ),
+
+        widgets.HTML(
+            "<p>"
+            "Calculate a route and choose a row inside "
+            "the output table before running the cloud "
+            "test. The cloud test encrypts the selected "
+            "row, embeds it in an image, extracts it, "
+            "and verifies decryption."
+            "</p>"
+        ),
+
+        cloud_servers_slider,
+        server_capacity_slider,
+        cloud_requests_slider,
+        request_interval_slider,
+        cloud_processing_slider,
+        run_cloud_button,
+
+        output
+    ])
+)
